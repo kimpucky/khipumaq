@@ -2,8 +2,12 @@ import base64
 import hashlib
 import json
 import os
+import plistlib
 import re
 import socket
+import subprocess
+import sys
+import uuid
 from pathlib import Path
 
 from arango.exceptions import CollectionCreateError
@@ -142,9 +146,18 @@ def gateway_record_to_episode(record, seq, source_file):
     }
 
 
-def read_machine_id(path=Path("/etc/machine-id")):
-    """The 32-hex machine id, un-hyphenated, matching the existing episodes."""
-    return path.read_text(encoding="utf-8").strip()
+def read_machine_id(path=None):
+    """Return a stable origin identifier, using the platform's machine ID."""
+    if path is not None:
+        return Path(path).read_text(encoding="utf-8").strip()
+    if sys.platform == "darwin":
+        result = subprocess.run(
+            ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice", "-a"],
+            check=True, capture_output=True,
+        )
+        device = plistlib.loads(result.stdout)[0]
+        return uuid.UUID(device["IOPlatformUUID"]).hex
+    return Path("/etc/machine-id").read_text(encoding="utf-8").strip()
 
 
 # User-type records Claude Code writes that are not a prompt (amendment A21):
@@ -497,7 +510,7 @@ def codex_rollout_to_episodes(path, experiment_label=None, host=None, machine_id
 
 def codex_rollout_files(root):
     """Every rollout file under a Codex sessions tree, oldest first."""
-    return sorted(Path(root).glob("*/*/*/rollout-*.jsonl"))
+    return sorted(Path(root).rglob("rollout-*.jsonl"), key=lambda path: path.name)
 
 
 def ingest_codex_rollout(db, path, experiment_label=None, dry_run=False, host=None, machine_id=None, canonical=str):

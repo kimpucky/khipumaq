@@ -217,6 +217,9 @@ def _install(skip_codex):
     if setup.has_systemd_user():
         setup.install_timer()
         print("khipumaq: nightly sweep timer enabled (systemctl --user status khipumaq-sweep.timer).")
+    elif sys.platform == "darwin":
+        setup.install_launchd()
+        print("khipumaq: daily macOS launchd sweep enabled.")
     else:
         print("khipumaq: no systemd user session; schedule `khipumaq sweep` yourself.", file=sys.stderr)
     try:
@@ -256,6 +259,8 @@ def _uninstall():
     setup.uninstall_claude(*_claude_paths())
     setup.uninstall_codex(setup.codex_home())
     setup.uninstall_timer()
+    if sys.platform == "darwin":
+        setup.uninstall_launchd()
     from khipumaq.wsl import windows_profile
 
     if (profile := windows_profile()) is not None:
