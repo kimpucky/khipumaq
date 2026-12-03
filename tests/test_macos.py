@@ -73,7 +73,7 @@ def test_hook_runner_keeps_ingest_result_and_payload(monkeypatch):
         assert kwargs == {"input": "hook-payload", "text": True, "timeout": 300}
         return SimpleNamespace(returncode=2)
     monkeypatch.setattr(hook_runner.subprocess, "run", run)
-    assert hook_runner.main() == 2
+    assert hook_runner.main(["codex"]) == 2
 
 
 def test_hook_runner_reports_timeout(monkeypatch):
@@ -83,7 +83,7 @@ def test_hook_runner_reports_timeout(monkeypatch):
     def run(args, **kwargs):
         raise hook_runner.subprocess.TimeoutExpired(args, 300)
     monkeypatch.setattr(hook_runner.subprocess, "run", run)
-    assert hook_runner.main() == 124
+    assert hook_runner.main(["claude-session"]) == 124
 
 
 def test_codex_discovery_includes_flat_archives_and_dated_rollouts(tmp_path):

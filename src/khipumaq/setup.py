@@ -344,7 +344,7 @@ def codex_hook(stdin=sys.stdin):
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "a") as out:
         child = subprocess.Popen(
-            [sys.executable, "-m", "khipumaq.hook_runner"],
+            [sys.executable, "-m", "khipumaq.hook_runner", "codex"],
             stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT,
             start_new_session=True, text=True,
         )
@@ -364,7 +364,7 @@ def claude_hook(stdin=sys.stdin):
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "a") as out:
         child = subprocess.Popen(
-            ["timeout", "300", sys.executable, "-m", "khipumaq.ingest", "claude-session"],
+            [sys.executable, "-m", "khipumaq.hook_runner", "claude-session"],
             stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT,
             start_new_session=True, text=True,
         )
