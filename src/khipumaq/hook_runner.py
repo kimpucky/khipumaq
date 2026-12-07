@@ -1,6 +1,6 @@
 """Bound detached hook ingestion without requiring GNU timeout, which macOS
-lacks. Takes the `khipumaq.ingest` subcommand (`codex` or `claude-session`)
-as its one argument and passes the hook JSON through on stdin."""
+lacks. Takes the `khipumaq.ingest` subcommand (`codex`, `claude-session`, or
+`antigravity`) as its one argument and passes the hook JSON through on stdin."""
 
 import subprocess
 import sys

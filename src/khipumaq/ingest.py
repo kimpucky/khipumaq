@@ -578,10 +578,18 @@ def main(argv=None):
     cx.add_argument("--host", help="originating hostname (default: this machine)")
     cx.add_argument("--machine-id", help="originating /etc/machine-id (default: this machine)")
     cx.add_argument("--dry-run", action="store_true", help="count without writing")
+    ag = sub.add_parser("antigravity", help="ingest one Antigravity conversation (dir/transcript path or hook JSON on stdin)")
+    ag.add_argument("path", nargs="?", help="conversation dir or transcript JSONL; omit to read agy hook JSON from stdin")
+    ag.add_argument("--label", help="experiment label (default: from history.jsonl, hook workspace, or paths)")
+    ag.add_argument("--host", help="originating hostname (default: this machine)")
+    ag.add_argument("--machine-id", help="originating /etc/machine-id (default: this machine)")
+    ag.add_argument("--dry-run", action="store_true", help="count without writing")
     args = parser.parse_args(argv)
 
     if args.command == "codex":
         return _main_codex(args)
+    if args.command == "antigravity":
+        return _main_antigravity(args)
 
     if args.path:
         path = Path(args.path)
@@ -646,6 +654,62 @@ def _main_codex(args):
     if not args.dry_run:
         emit_ingest_event(kind="codex", label=args.label, host=host, count=count, source_file=args.root if args.all else files[0])
     print(f"codex: {verb} {count} episodes from {where} (host={host})")
+    return 0
+
+
+def _resolve_antigravity_dir(path_arg, hook):
+    if path_arg:
+        p = Path(path_arg)
+        if p.is_file() and len(p.parents) >= 3 and p.parent.name == "logs":
+            return p.parents[2]
+        return p
+    if hook.get("transcriptPath"):
+        return Path(hook["transcriptPath"]).parents[2]
+    if hook.get("artifactDirectoryPath"):
+        return Path(hook["artifactDirectoryPath"])
+    if hook.get("conversationId"):
+        return Path.home() / ".gemini" / "antigravity-cli" / "brain" / hook["conversationId"]
+    raise KeyError("transcriptPath, artifactDirectoryPath, or conversationId")
+
+
+def _main_antigravity(args):
+    import sys
+
+    from khipumaq.antigravity import ingest_antigravity_session
+
+    workspace_hint = None
+    if args.path:
+        conversation_dir = _resolve_antigravity_dir(args.path, None)
+    else:
+        hook = json.load(sys.stdin)
+        conversation_dir = _resolve_antigravity_dir(None, hook)
+        workspace_hint = (hook.get("workspacePaths") or [None])[0] or hook.get("cwd")
+    transcript = conversation_dir / ".system_generated" / "logs" / "transcript_full.jsonl"
+    if not transcript.is_file():
+        if args.path:
+            print(f"antigravity: transcript not found: {transcript}", file=sys.stderr)
+            return 2
+        return 0
+    conversation_dir = conversation_dir.resolve()
+    host = args.host or socket.gethostname()
+    machine_id = args.machine_id or read_machine_id()
+
+    from khipumaq.db import get_database
+
+    db = get_database()
+    count = ingest_antigravity_session(
+        db,
+        conversation_dir,
+        label=args.label,
+        dry_run=args.dry_run,
+        host=host,
+        machine_id=machine_id,
+        workspace_hint=workspace_hint,
+    )
+    verb = "would ingest" if args.dry_run else "ingested"
+    if not args.dry_run:
+        emit_ingest_event(kind="antigravity", label=args.label, host=host, count=count, source_file=transcript)
+    print(f"antigravity: {verb} {count} episodes from {conversation_dir} (host={host})")
     return 0
 
 

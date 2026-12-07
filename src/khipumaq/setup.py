@@ -37,7 +37,7 @@ LEGACY_MCP_NAME = "llm-memory"
 CODEX_EVENTS = ("SessionEnd", "SubagentStop", "Stop")
 CODEX_OPTIONAL = ("Stop",)  # older Codex builds have no Stop hook; install goes on without it
 CLAUDE_EVENTS = ("SessionEnd", "Stop")
-_OURS = ("khipumaq ingest claude-session", "khipumaq codex-hook", "khipumaq claude-hook")
+_OURS = ("khipumaq ingest claude-session", "khipumaq codex-hook", "khipumaq claude-hook", "khipumaq agy-hook")
 _LEGACY = ("llm_memory.ingest", "codex-hook-ingest")
 
 
@@ -69,6 +69,10 @@ def _claude_turn_hook_command():
 
 def _codex_hook_command():
     return " ".join(command_prefix() + ["codex-hook"])
+
+
+def _agy_hook_command():
+    return " ".join(command_prefix() + ["agy-hook"])
 
 
 def _mcp_entry():
@@ -370,6 +374,60 @@ def claude_hook(stdin=sys.stdin):
         )
         child.stdin.write(payload)
         child.stdin.close()
+    return 0
+
+
+# -- Antigravity (agy) ---------------------------------------------------------
+
+def agy_home():
+    return Path.home() / ".gemini" / "config"
+
+
+def install_agy(hooks_path, mcp_config_path):
+    hooks_doc = _load(hooks_path)
+    hooks_doc[MCP_NAME] = {
+        "Stop": [{"type": "command", "command": _agy_hook_command()}]
+    }
+    _write_json(hooks_path, hooks_doc)
+
+    prefix = command_prefix()
+    config = _load(mcp_config_path)
+    config.setdefault("mcpServers", {})[MCP_NAME] = {
+        "command": prefix[0],
+        "args": prefix[1:] + ["serve"],
+    }
+    _write_json(mcp_config_path, config)
+
+
+def uninstall_agy(hooks_path, mcp_config_path):
+    if hooks_path.exists():
+        hooks_doc = _load(hooks_path)
+        if hooks_doc.pop(MCP_NAME, None) is not None:
+            _write_json(hooks_path, hooks_doc)
+    if mcp_config_path.exists():
+        config = _load(mcp_config_path)
+        if config.get("mcpServers", {}).pop(MCP_NAME, None) is not None:
+            _write_json(mcp_config_path, config)
+
+
+def agy_hook(stdin=sys.stdin, stdout=sys.stdout):
+    """Antigravity's Stop hook runs synchronously and expects JSON on stdout.
+    Hand the hook JSON to a detached ingest and return immediately with
+    {"decision": "allow"}."""
+    payload = stdin.read()
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    log = state / "khipumaq" / "agy-hook.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "a") as out:
+        child = subprocess.Popen(
+            [sys.executable, "-m", "khipumaq.hook_runner", "antigravity"],
+            stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT,
+            start_new_session=True, text=True,
+        )
+        child.stdin.write(payload)
+        child.stdin.close()
+    stdout.write(json.dumps({"decision": "allow"}) + "\n")
+    stdout.flush()
     return 0
 
 
