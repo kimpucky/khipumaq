@@ -19,6 +19,7 @@ Claude Code's state.
 
 import json
 import os
+import plistlib
 import re
 import select
 import shutil
@@ -36,7 +37,7 @@ LEGACY_MCP_NAME = "llm-memory"
 CODEX_EVENTS = ("SessionEnd", "SubagentStop", "Stop")
 CODEX_OPTIONAL = ("Stop",)  # older Codex builds have no Stop hook; install goes on without it
 CLAUDE_EVENTS = ("SessionEnd", "Stop")
-_OURS = ("khipumaq ingest claude-session", "khipumaq codex-hook", "khipumaq claude-hook")
+_OURS = ("khipumaq ingest claude-session", "khipumaq codex-hook", "khipumaq claude-hook", "khipumaq agy-hook")
 _LEGACY = ("llm_memory.ingest", "codex-hook-ingest")
 
 
@@ -68,6 +69,10 @@ def _claude_turn_hook_command():
 
 def _codex_hook_command():
     return " ".join(command_prefix() + ["codex-hook"])
+
+
+def _agy_hook_command():
+    return " ".join(command_prefix() + ["agy-hook"])
 
 
 def _mcp_entry():
@@ -343,7 +348,7 @@ def codex_hook(stdin=sys.stdin):
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "a") as out:
         child = subprocess.Popen(
-            ["timeout", "300", sys.executable, "-m", "khipumaq.ingest", "codex"],
+            [sys.executable, "-m", "khipumaq.hook_runner", "codex"],
             stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT,
             start_new_session=True, text=True,
         )
@@ -363,12 +368,66 @@ def claude_hook(stdin=sys.stdin):
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "a") as out:
         child = subprocess.Popen(
-            ["timeout", "300", sys.executable, "-m", "khipumaq.ingest", "claude-session"],
+            [sys.executable, "-m", "khipumaq.hook_runner", "claude-session"],
             stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT,
             start_new_session=True, text=True,
         )
         child.stdin.write(payload)
         child.stdin.close()
+    return 0
+
+
+# -- Antigravity (agy) ---------------------------------------------------------
+
+def agy_home():
+    return Path.home() / ".gemini" / "config"
+
+
+def install_agy(hooks_path, mcp_config_path):
+    hooks_doc = _load(hooks_path)
+    hooks_doc[MCP_NAME] = {
+        "Stop": [{"type": "command", "command": _agy_hook_command()}]
+    }
+    _write_json(hooks_path, hooks_doc)
+
+    prefix = command_prefix()
+    config = _load(mcp_config_path)
+    config.setdefault("mcpServers", {})[MCP_NAME] = {
+        "command": prefix[0],
+        "args": prefix[1:] + ["serve"],
+    }
+    _write_json(mcp_config_path, config)
+
+
+def uninstall_agy(hooks_path, mcp_config_path):
+    if hooks_path.exists():
+        hooks_doc = _load(hooks_path)
+        if hooks_doc.pop(MCP_NAME, None) is not None:
+            _write_json(hooks_path, hooks_doc)
+    if mcp_config_path.exists():
+        config = _load(mcp_config_path)
+        if config.get("mcpServers", {}).pop(MCP_NAME, None) is not None:
+            _write_json(mcp_config_path, config)
+
+
+def agy_hook(stdin=sys.stdin, stdout=sys.stdout):
+    """Antigravity's Stop hook runs synchronously and expects JSON on stdout.
+    Hand the hook JSON to a detached ingest and return immediately with
+    {"decision": "allow"}."""
+    payload = stdin.read()
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    log = state / "khipumaq" / "agy-hook.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "a") as out:
+        child = subprocess.Popen(
+            [sys.executable, "-m", "khipumaq.hook_runner", "antigravity"],
+            stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT,
+            start_new_session=True, text=True,
+        )
+        child.stdin.write(payload)
+        child.stdin.close()
+    stdout.write(json.dumps({"decision": "allow"}) + "\n")
+    stdout.flush()
     return 0
 
 
@@ -415,6 +474,63 @@ def uninstall_timer():
     for suffix in ("service", "timer"):
         (_unit_dir() / f"{UNIT}.{suffix}").unlink(missing_ok=True)
     subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+
+
+# -- Daily sweep on macOS -----------------------------------------------------
+
+LAUNCHD_LABEL = "com.fsgeek.khipumaq.sweep"
+
+
+def install_launchd():
+    """Run a daily sweep in the current macOS user's launchd session."""
+    path = _launchd_plist_path()
+    state = Path.home() / ".local" / "state" / "khipumaq"
+    state.mkdir(parents=True, exist_ok=True)
+    state.chmod(0o700)
+    logs = [state / "sweep.stdout.log", state / "sweep.stderr.log"]
+    for log in logs:
+        log.touch(exist_ok=True)
+        log.chmod(0o600)
+    document = {
+        "Label": LAUNCHD_LABEL,
+        "ProgramArguments": command_prefix() + ["sweep"],
+        "StartCalendarInterval": {"Hour": 3, "Minute": 15},
+        "EnvironmentVariables": {"HOME": str(Path.home())},
+        "StandardOutPath": str(logs[0]),
+        "StandardErrorPath": str(logs[1]),
+    }
+    if path.exists():
+        previous = plistlib.loads(path.read_bytes())
+        if previous.get("Label") != LAUNCHD_LABEL or previous.get("ProgramArguments") != document["ProgramArguments"]:
+            raise ValueError(f"Unmanaged launchd job at {path}; left untouched")
+        subprocess.run(
+            ["/bin/launchctl", "bootout", f"gui/{os.getuid()}", str(path)],
+            capture_output=True,
+        )
+    _atomic_write(path, plistlib.dumps(document).decode("utf-8"))
+    path.chmod(0o600)
+    subprocess.run(
+        ["/bin/launchctl", "bootstrap", f"gui/{os.getuid()}", str(path)],
+        check=True, capture_output=True,
+    )
+
+
+def uninstall_launchd():
+    """Remove only this package's macOS sweep job."""
+    path = _launchd_plist_path()
+    if not path.exists():
+        return
+    if plistlib.loads(path.read_bytes()).get("Label") != LAUNCHD_LABEL:
+        raise ValueError(f"Unmanaged launchd job at {path}; left untouched")
+    subprocess.run(
+        ["/bin/launchctl", "bootout", f"gui/{os.getuid()}", str(path)],
+        capture_output=True,
+    )
+    path.unlink()
+
+
+def _launchd_plist_path():
+    return Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
 
 
 # -- Windows clients on a WSL machine -----------------------------------------

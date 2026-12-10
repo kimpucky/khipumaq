@@ -459,3 +459,49 @@ def test_claude_hook_returns_quickly_and_logs_detached_ingest(tmp_path, monkeypa
     while time.monotonic() < deadline and not (log.exists() and "transcript not found" in log.read_text()):
         time.sleep(0.02)
     assert "transcript not found" in log.read_text(encoding="utf-8")
+
+
+def test_install_agy_and_uninstall_agy_preserve_unrelated_entries(tmp_path):
+    hooks_path = tmp_path / ".gemini" / "config" / "hooks.json"
+    mcp_path = tmp_path / ".gemini" / "config" / "mcp_config.json"
+    other_hook = {"Stop": [{"type": "command", "command": "/opt/other-agy-hook"}]}
+    _write_json(hooks_path, {"other": other_hook})
+    _write_json(mcp_path, {"mcpServers": {"qhaway": {"command": "uvx", "args": ["qhaway", "serve"]}}})
+
+    setup.install_agy(hooks_path, mcp_path)
+    setup.install_agy(hooks_path, mcp_path)
+
+    hooks_doc = json.loads(hooks_path.read_text(encoding="utf-8"))
+    mcp_doc = json.loads(mcp_path.read_text(encoding="utf-8"))
+    assert hooks_doc["other"] == other_hook
+    assert hooks_doc["khipumaq"] == {
+        "Stop": [{"type": "command", "command": " ".join(setup.command_prefix() + ["agy-hook"])}]
+    }
+    assert mcp_doc["mcpServers"]["qhaway"] == {"command": "uvx", "args": ["qhaway", "serve"]}
+    assert mcp_doc["mcpServers"]["khipumaq"] == {
+        "command": setup.command_prefix()[0],
+        "args": setup.command_prefix()[1:] + ["serve"],
+    }
+
+    setup.uninstall_agy(hooks_path, mcp_path)
+    hooks_doc = json.loads(hooks_path.read_text(encoding="utf-8"))
+    mcp_doc = json.loads(mcp_path.read_text(encoding="utf-8"))
+    assert hooks_doc == {"other": other_hook}
+    assert mcp_doc == {"mcpServers": {"qhaway": {"command": "uvx", "args": ["qhaway", "serve"]}}}
+
+
+def test_agy_hook_returns_allow_json_quickly_and_detaches(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    payload = json.dumps({
+        "conversationId": "c1",
+        "transcriptPath": str(tmp_path / "brain" / "c1" / ".system_generated" / "logs" / "transcript.jsonl"),
+        "workspacePaths": ["/Users/kim/blog"],
+    })
+    out = io.StringIO()
+    started = time.monotonic()
+    assert setup.agy_hook(io.StringIO(payload), stdout=out) == 0
+    assert time.monotonic() - started < 0.75
+    assert json.loads(out.getvalue()) == {"decision": "allow"}
+    log = tmp_path / "state" / "khipumaq" / "agy-hook.log"
+    assert log.exists()

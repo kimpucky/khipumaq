@@ -48,17 +48,27 @@ def _workspaces(history):
     return found
 
 
-def antigravity_label(conversation_dir, transcript, workspaces):
-    """(label, how it was found): "history", "paths" or "none"."""
+def antigravity_label(conversation_dir, transcript, workspaces, workspace_hint=None):
+    """(label, how it was found): "history", "hook", "paths" or "none"."""
     if conversation_dir.name in workspaces:
         return label_from_path(workspaces[conversation_dir.name]), "history"
+    if workspace_hint:
+        return label_from_path(workspace_hint), "hook"
     counts = Counter(label_from_path(p) for p in _PROJECT_PATH.findall(transcript.read_text(errors="replace")))
     if counts and counts.most_common(1)[0][1] >= _MIN_PATH_MENTIONS:
         return counts.most_common(1)[0][0], "paths"
     return "antigravity", "none"
 
 
-def antigravity_session_to_episodes(conversation_dir, host=None, machine_id=None, canonical=str, workspaces=None):
+def antigravity_session_to_episodes(
+    conversation_dir,
+    host=None,
+    machine_id=None,
+    canonical=str,
+    workspaces=None,
+    label=None,
+    workspace_hint=None,
+):
     """Yield one episode per planner response with prose, paired with the
     user input before it. Tool-call-only responses are not episodes; the
     model's `thinking` stays in `raw`."""
@@ -66,7 +76,12 @@ def antigravity_session_to_episodes(conversation_dir, host=None, machine_id=None
     transcript = conversation_dir / ".system_generated" / "logs" / "transcript_full.jsonl"
     if workspaces is None:
         workspaces = _workspaces(conversation_dir.parent.parent / "history.jsonl")
-    label, label_source = antigravity_label(conversation_dir, transcript, workspaces)
+    if label is not None:
+        resolved_label, label_source = label, "cli"
+    else:
+        resolved_label, label_source = antigravity_label(
+            conversation_dir, transcript, workspaces, workspace_hint=workspace_hint
+        )
     prompt, prompt_ts = "", None
     for s in _records(transcript):
         if s.get("type") == "USER_INPUT":
@@ -80,7 +95,7 @@ def antigravity_session_to_episodes(conversation_dir, host=None, machine_id=None
             "session_id": conversation_dir.name,
             "ts": s.get("created_at"),
             "model": None,  # not in the transcript
-            "experiment_label": label,
+            "experiment_label": resolved_label,
             "source_file": canonical(transcript),
             "user_message": prompt,
             "user_ts": prompt_ts,
@@ -112,6 +127,40 @@ def _store_raw(db, path, host, machine_id, canonical):
     trim_raw(db, host, canonical(path), length)
 
 
+def ingest_antigravity_session(
+    db,
+    conversation_dir,
+    label=None,
+    dry_run=False,
+    host=None,
+    machine_id=None,
+    canonical=str,
+    workspaces=None,
+    workspace_hint=None,
+):
+    """Ingest one Antigravity conversation directory. Returns episode count."""
+    conversation_dir = Path(conversation_dir)
+    episodes = list(
+        antigravity_session_to_episodes(
+            conversation_dir,
+            host=host,
+            machine_id=machine_id,
+            canonical=canonical,
+            workspaces=workspaces,
+            label=label,
+            workspace_hint=workspace_hint,
+        )
+    )
+    if dry_run:
+        return len(episodes)
+    for f in _conversation_files(conversation_dir):
+        _store_raw(db, f, host, machine_id, canonical)
+    col = db.collection(EPISODES)
+    for episode in episodes:
+        col.insert(episode, overwrite=True)
+    return len(episodes)
+
+
 def antigravity_sweep(db, root, since=None, host=None, machine_id=None, canonical=str):
     """Ingest every conversation with a file modified at or after `since`
     (epoch seconds; None for all). Returns (conversations, episodes)."""
@@ -125,12 +174,10 @@ def antigravity_sweep(db, root, since=None, host=None, machine_id=None, canonica
     workspaces = _workspaces(history)
     conversations = [p.parents[2] for p in sorted(root.glob("brain/*/.system_generated/logs/transcript_full.jsonl"))
                      if any(fresh(f) for f in _conversation_files(p.parents[2]))]
-    col = db.collection(EPISODES)
-    count = 0
-    for d in conversations:
-        for f in _conversation_files(d):
-            _store_raw(db, f, host, machine_id, canonical)
-        for episode in antigravity_session_to_episodes(d, host, machine_id, canonical, workspaces):
-            col.insert(episode, overwrite=True)
-            count += 1
+    count = sum(
+        ingest_antigravity_session(
+            db, d, host=host, machine_id=machine_id, canonical=canonical, workspaces=workspaces
+        )
+        for d in conversations
+    )
     return (len(conversations), count)

@@ -31,9 +31,11 @@ def main(argv=None):
     sweep.add_argument("--all", action="store_true", help="ignore the last sweep; ingest every session file")
     install = sub.add_parser("install", help="wire hooks and the MCP server on this machine")
     install.add_argument("--no-codex", action="store_true", help="skip the Codex hooks")
+    install.add_argument("--no-agy", action="store_true", help="skip the Antigravity hooks")
     sub.add_parser("uninstall", help="remove khipumaq's hooks and MCP entry")
     sub.add_parser("codex-hook", help="(run by Codex) detach an ingest of the closing rollout")
     sub.add_parser("claude-hook", help="(run by Claude Code after each turn) detach an ingest of the session")
+    sub.add_parser("agy-hook", help="(run by Antigravity after each turn) detach an ingest of the session")
     args = parser.parse_args(argv)
 
     if args.command == "serve":
@@ -65,8 +67,12 @@ def main(argv=None):
         from khipumaq.setup import codex_hook
 
         return codex_hook()
+    if args.command == "agy-hook":
+        from khipumaq.setup import agy_hook
+
+        return agy_hook()
     if args.command == "install":
-        return _install(skip_codex=args.no_codex)
+        return _install(skip_codex=args.no_codex, skip_agy=args.no_agy)
     return _uninstall()
 
 
@@ -188,7 +194,12 @@ def _claude_paths():
     return home / ".claude" / "settings.json", home / ".claude.json"
 
 
-def _install(skip_codex):
+def _agy_paths():
+    home = Path.home() / ".gemini" / "config"
+    return home / "hooks.json", home / "mcp_config.json"
+
+
+def _install(skip_codex, skip_agy=False):
     from khipumaq import setup
     from khipumaq.db import config_path
 
@@ -209,6 +220,13 @@ def _install(skip_codex):
             # The hooks are written but untrusted, so Codex will not run them.
             print(f"khipumaq: Codex hooks NOT trusted: {exc}", file=sys.stderr)
             status = 1
+    if skip_agy:
+        pass
+    elif not (Path.home() / ".gemini").is_dir():
+        print(f"khipumaq: no Antigravity home at {Path.home() / '.gemini'}; Antigravity hooks skipped.")
+    else:
+        setup.install_agy(*_agy_paths())
+        print("khipumaq: Antigravity Stop hook and MCP server installed.")
     from khipumaq.wsl import windows_path, windows_profile
 
     if (profile := windows_profile()) is not None:
@@ -217,6 +235,9 @@ def _install(skip_codex):
     if setup.has_systemd_user():
         setup.install_timer()
         print("khipumaq: nightly sweep timer enabled (systemctl --user status khipumaq-sweep.timer).")
+    elif sys.platform == "darwin":
+        setup.install_launchd()
+        print("khipumaq: daily macOS launchd sweep enabled.")
     else:
         print("khipumaq: no systemd user session; schedule `khipumaq sweep` yourself.", file=sys.stderr)
     try:
@@ -255,7 +276,10 @@ def _uninstall():
 
     setup.uninstall_claude(*_claude_paths())
     setup.uninstall_codex(setup.codex_home())
+    setup.uninstall_agy(*_agy_paths())
     setup.uninstall_timer()
+    if sys.platform == "darwin":
+        setup.uninstall_launchd()
     from khipumaq.wsl import windows_profile
 
     if (profile := windows_profile()) is not None:
