@@ -32,10 +32,12 @@ def main(argv=None):
     install = sub.add_parser("install", help="wire hooks and the MCP server on this machine")
     install.add_argument("--no-codex", action="store_true", help="skip the Codex hooks")
     install.add_argument("--no-agy", action="store_true", help="skip the Antigravity hooks")
+    install.add_argument("--no-pi", action="store_true", help="skip the Pi extension and MCP entry")
     sub.add_parser("uninstall", help="remove khipumaq's hooks and MCP entry")
     sub.add_parser("codex-hook", help="(run by Codex) detach an ingest of the closing rollout")
     sub.add_parser("claude-hook", help="(run by Claude Code after each turn) detach an ingest of the session")
     sub.add_parser("agy-hook", help="(run by Antigravity after each turn) detach an ingest of the session")
+    sub.add_parser("pi-hook", help="(run by Pi extension on agent_settled/session_shutdown) detach an ingest of the session")
     args = parser.parse_args(argv)
 
     if args.command == "serve":
@@ -71,8 +73,12 @@ def main(argv=None):
         from khipumaq.setup import agy_hook
 
         return agy_hook()
+    if args.command == "pi-hook":
+        from khipumaq.setup import pi_hook
+
+        return pi_hook()
     if args.command == "install":
-        return _install(skip_codex=args.no_codex, skip_agy=args.no_agy)
+        return _install(skip_codex=args.no_codex, skip_agy=args.no_agy, skip_pi=args.no_pi)
     return _uninstall()
 
 
@@ -158,6 +164,12 @@ def _sweep(everything):
     conversations, count = antigravity_sweep(get_database(), agy_root, since=since, host=host, machine_id=read_machine_id())
     emit_ingest_event(kind="sweep-antigravity", label=None, host=host, count=count, source_file=agy_root)
     print(f"sweep: antigravity: {count} episodes from {conversations} conversations under {agy_root}")
+    from khipumaq.pi import pi_agent_dir, pi_sweep
+
+    pi_root = pi_agent_dir() / "sessions"
+    pi_files, pi_count = pi_sweep(get_database(), pi_root, since=since, host=host, machine_id=read_machine_id())
+    emit_ingest_event(kind="sweep-pi", label=None, host=host, count=pi_count, source_file=pi_root)
+    print(f"sweep: pi: {pi_count} episodes from {pi_files} files under {pi_root}")
     _sweep_windows(get_database(), since, host)
     SWEEP_STATE.parent.mkdir(parents=True, exist_ok=True)
     SWEEP_STATE.write_text(str(started))
@@ -199,7 +211,8 @@ def _agy_paths():
     return home / "hooks.json", home / "mcp_config.json"
 
 
-def _install(skip_codex, skip_agy=False):
+def _install(skip_codex, skip_agy=False, skip_pi=False):
+    import shutil
     from khipumaq import setup
     from khipumaq.db import config_path
 
@@ -227,6 +240,13 @@ def _install(skip_codex, skip_agy=False):
     else:
         setup.install_agy(*_agy_paths())
         print("khipumaq: Antigravity Stop hook and MCP server installed.")
+    if skip_pi:
+        pass
+    elif not setup.pi_agent_dir().is_dir() and shutil.which("pi") is None:
+        print(f"khipumaq: no Pi agent dir at {setup.pi_agent_dir()}; Pi extension skipped.")
+    else:
+        setup.install_pi(setup.pi_agent_dir())
+        print("khipumaq: Pi extension and MCP server installed.")
     from khipumaq.wsl import windows_path, windows_profile
 
     if (profile := windows_profile()) is not None:
@@ -277,6 +297,7 @@ def _uninstall():
     setup.uninstall_claude(*_claude_paths())
     setup.uninstall_codex(setup.codex_home())
     setup.uninstall_agy(*_agy_paths())
+    setup.uninstall_pi(setup.pi_agent_dir())
     setup.uninstall_timer()
     if sys.platform == "darwin":
         setup.uninstall_launchd()

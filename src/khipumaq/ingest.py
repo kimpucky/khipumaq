@@ -584,12 +584,22 @@ def main(argv=None):
     ag.add_argument("--host", help="originating hostname (default: this machine)")
     ag.add_argument("--machine-id", help="originating /etc/machine-id (default: this machine)")
     ag.add_argument("--dry-run", action="store_true", help="count without writing")
+    pi = sub.add_parser("pi", help="ingest Pi session JSONL files (one path, --all under --root, or hook JSON on stdin)")
+    pi.add_argument("path", nargs="?", help="one Pi session JSONL; omit (without --all) to read hook JSON from stdin")
+    pi.add_argument("--all", action="store_true", help="every Pi session JSONL under --root")
+    pi.add_argument("--root", default=None, help="Pi agent or sessions dir (default: ~/.pi/agent/sessions)")
+    pi.add_argument("--label", help="experiment label (default: derived from session header cwd)")
+    pi.add_argument("--host", help="originating hostname (default: this machine)")
+    pi.add_argument("--machine-id", help="originating /etc/machine-id (default: this machine)")
+    pi.add_argument("--dry-run", action="store_true", help="count without writing")
     args = parser.parse_args(argv)
 
     if args.command == "codex":
         return _main_codex(args)
     if args.command == "antigravity":
         return _main_antigravity(args)
+    if args.command == "pi":
+        return _main_pi(args)
 
     if args.path:
         path = Path(args.path)
@@ -710,6 +720,77 @@ def _main_antigravity(args):
     if not args.dry_run:
         emit_ingest_event(kind="antigravity", label=args.label, host=host, count=count, source_file=transcript)
     print(f"antigravity: {verb} {count} episodes from {conversation_dir} (host={host})")
+    return 0
+
+
+def _main_pi(args):
+    import sys
+
+    from khipumaq.pi import (
+        allowed_pi_session_roots,
+        ingest_pi_session,
+        is_pi_session_file,
+        pi_agent_dir,
+        pi_session_files,
+    )
+
+    if args.path and args.all:
+        print("pi: give PATH or --all, not both", file=sys.stderr)
+        return 2
+    cwd_hint = None
+    root = Path(args.root) if args.root else (pi_agent_dir() / "sessions")
+    if args.all:
+        files = pi_session_files(root)
+    elif args.path:
+        p = Path(args.path)
+        if p.is_symlink():
+            print(f"pi: refusing symlinked session path: {p}", file=sys.stderr)
+            return 2
+        files = [p]
+    else:
+        hook = json.load(sys.stdin)
+        session_file = hook.get("sessionFile") or hook.get("transcript_path")
+        cwd_hint = hook.get("cwd")
+        if not session_file:
+            return 0
+        p = Path(session_file)
+        if p.is_symlink() or not p.is_file():
+            return 0
+        allowed = allowed_pi_session_roots(args.root)
+        resolved = p.resolve()
+        if not any(resolved.is_relative_to(r) for r in allowed):
+            print(f"pi: refusing hook sessionFile outside Pi sessions dir: {p}", file=sys.stderr)
+            return 0
+        if not is_pi_session_file(p):
+            print(f"pi: refusing non-session file in hook mode: {p}", file=sys.stderr)
+            return 0
+        files = [p]
+    missing = [f for f in files if not f.is_file()]
+    if missing:
+        print(f"pi: session not found: {missing[0]}", file=sys.stderr)
+        return 2
+    host = args.host or socket.gethostname()
+    machine_id = args.machine_id or read_machine_id()
+
+    from khipumaq.db import get_database
+
+    db = get_database()
+    count = 0
+    for file in files:
+        count += ingest_pi_session(
+            db,
+            file.resolve(),
+            label=args.label,
+            dry_run=args.dry_run,
+            host=host,
+            machine_id=machine_id,
+            cwd_hint=cwd_hint,
+        )
+    verb = "would ingest" if args.dry_run else "ingested"
+    where = f"{len(files)} files under {root}" if args.all else files[0]
+    if not args.dry_run:
+        emit_ingest_event(kind="pi", label=args.label, host=host, count=count, source_file=root if args.all else files[0])
+    print(f"pi: {verb} {count} episodes from {where} (host={host})")
     return 0
 
 

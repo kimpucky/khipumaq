@@ -37,8 +37,9 @@ LEGACY_MCP_NAME = "llm-memory"
 CODEX_EVENTS = ("SessionEnd", "SubagentStop", "Stop")
 CODEX_OPTIONAL = ("Stop",)  # older Codex builds have no Stop hook; install goes on without it
 CLAUDE_EVENTS = ("SessionEnd", "Stop")
-_OURS = ("khipumaq ingest claude-session", "khipumaq codex-hook", "khipumaq claude-hook", "khipumaq agy-hook")
+_OURS = ("khipumaq ingest claude-session", "khipumaq codex-hook", "khipumaq claude-hook", "khipumaq agy-hook", "khipumaq pi-hook")
 _LEGACY = ("llm_memory.ingest", "codex-hook-ingest")
+PI_EXTENSION_MARKER = "khipumaq-managed"
 
 
 def _checkout_root():
@@ -48,14 +49,30 @@ def _checkout_root():
     return root if (root / "pyproject.toml").exists() else None
 
 
+def _tool_binary():
+    """Return the persistent binary when installed via `uv tool install`
+    (not an ephemeral uvx cache), so private forks and local tool installs
+    invoke their own binary rather than pulling from PyPI."""
+    exe = Path(sys.executable)
+    parts = exe.parts
+    if "uv" in parts and "tools" in parts:
+        candidate = exe.parent / "khipumaq"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def command_prefix():
     """How hooks and the MCP entry invoke khipumaq on this machine. Absolute
-    paths throughout: Claude Code and Codex spawn hooks with a minimal PATH.
-    From a wheel, pinned to the installed version: the hooks run on every
-    session end with every transcript in reach, so a later release runs only
-    after the user runs `install` again, not whenever uvx resolves it."""
+    paths throughout: Claude Code, Codex, Antigravity, and Pi spawn hooks with
+    a minimal PATH. From an ephemeral uvx wheel, pinned to the installed
+    version: the hooks run on every session end with every transcript in reach,
+    so a later release runs only after the user runs `install` again, not
+    whenever uvx resolves it."""
     if _checkout_root() is not None:
         return [str(Path(sys.executable).parent / "khipumaq")]
+    if (tool_bin := _tool_binary()) is not None:
+        return [str(tool_bin)]
     return [shutil.which("uvx") or "uvx", "--from", f"khipumaq=={version('khipumaq')}", "khipumaq"]
 
 
@@ -93,12 +110,14 @@ def _load(path):
         raise ValueError(f"{path} is not valid JSON ({exc}); khipumaq left it untouched.") from exc
 
 
-def _atomic_write(path, text):
+def _atomic_write(path, text, *, mode=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
+        if mode is not None and os.name != "nt":
+            os.chmod(tmp, mode)
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
@@ -428,6 +447,121 @@ def agy_hook(stdin=sys.stdin, stdout=sys.stdout):
         child.stdin.close()
     stdout.write(json.dumps({"decision": "allow"}) + "\n")
     stdout.flush()
+    return 0
+
+
+# -- Pi (@earendil-works/pi-coding-agent) --------------------------------------
+
+def pi_agent_dir():
+    return Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi" / "agent").expanduser()
+
+
+def _pi_extension_source():
+    prefix = command_prefix()
+    cmd = prefix[0]
+    args = prefix[1:] + ["pi-hook"]
+    return (
+        f"// {PI_EXTENSION_MARKER}: auto-ingests Pi sessions into khipumaq on agent_settled & session_shutdown.\n"
+        "// Re-run `khipumaq install` to update, or `khipumaq uninstall` to remove.\n"
+        'import { spawn } from "node:child_process";\n'
+        'import { statSync } from "node:fs";\n\n'
+        f"const CMD = {json.dumps(cmd)};\n"
+        f"const ARGS = {json.dumps(args)};\n\n"
+        'let lastIngestedFingerprint = "";\n\n'
+        "function ingestSession(ctx: { cwd: string; sessionManager: { getSessionFile(): string | undefined } }): void {\n"
+        "  const sessionFile = ctx.sessionManager.getSessionFile();\n"
+        "  if (!sessionFile) return;\n"
+        "  try {\n"
+        "    const st = statSync(sessionFile);\n"
+        "    const fingerprint = `${sessionFile}:${st.mtimeMs}:${st.size}`;\n"
+        "    if (fingerprint === lastIngestedFingerprint) return;\n"
+        "    lastIngestedFingerprint = fingerprint;\n"
+        '    const child = spawn(CMD, ARGS, { stdio: ["pipe", "ignore", "ignore"], detached: true });\n'
+        '    child.on("error", () => {});\n'
+        '    child.stdin?.on("error", () => {});\n'
+        "    child.stdin?.end(JSON.stringify({ sessionFile, cwd: ctx.cwd }));\n"
+        "    child.unref();\n"
+        "  } catch {\n"
+        "    // Non-fatal: the daily khipumaq sweep catches any missed session.\n"
+        "  }\n"
+        "}\n\n"
+        "export default function (pi: { on(event: string, handler: (...args: any[]) => void): void }) {\n"
+        '  pi.on("agent_settled", (_event, ctx) => {\n'
+        "    ingestSession(ctx);\n"
+        "  });\n"
+        '  pi.on("session_shutdown", (_event, ctx) => {\n'
+        "    ingestSession(ctx);\n"
+        "  });\n"
+        "}\n"
+    )
+
+
+def _check_pi_symlinks(agent_dir):
+    ext_dir = agent_dir / "extensions"
+    ext_path = ext_dir / "khipumaq.ts"
+    mcp_path = agent_dir / "mcp.json"
+    for p in (agent_dir, ext_dir, ext_path, mcp_path):
+        if p.is_symlink():
+            raise ValueError(f"{p} is a symlink; khipumaq left it untouched.")
+    return ext_path, mcp_path
+
+
+def install_pi(agent_dir):
+    agent_dir = Path(agent_dir)
+    ext_path, mcp_path = _check_pi_symlinks(agent_dir)
+    if ext_path.exists():
+        existing = ext_path.read_text(encoding="utf-8", errors="replace")
+        if PI_EXTENSION_MARKER not in existing:
+            raise ValueError(
+                f"{ext_path} exists without '{PI_EXTENSION_MARKER}' marker; khipumaq left it untouched."
+            )
+    _atomic_write(ext_path, _pi_extension_source(), mode=0o644)
+
+    prefix = command_prefix()
+    config = _load(mcp_path)
+    config.setdefault("$schema", "https://pi.dev/schemas/mcp.schema.json")
+    config.setdefault("mcpServers", {})[MCP_NAME] = {
+        "command": prefix[0],
+        "args": prefix[1:] + ["serve"],
+    }
+    _atomic_write(mcp_path, json.dumps(config, indent=2) + "\n", mode=0o600)
+
+
+def uninstall_pi(agent_dir):
+    agent_dir = Path(agent_dir)
+    ext_path, mcp_path = _check_pi_symlinks(agent_dir)
+    if ext_path.exists():
+        existing = ext_path.read_text(encoding="utf-8", errors="replace")
+        if PI_EXTENSION_MARKER in existing:
+            ext_path.unlink()
+    if mcp_path.exists():
+        config = _load(mcp_path)
+        if config.get("mcpServers", {}).pop(MCP_NAME, None) is not None:
+            _atomic_write(mcp_path, json.dumps(config, indent=2) + "\n", mode=0o600)
+
+
+def pi_hook(stdin=sys.stdin):
+    """Pi's extension calls this asynchronously on agent_settled and
+    session_shutdown. Detach the ingest into hook_runner and return at once."""
+    payload = stdin.read()
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    log = state / "khipumaq" / "pi-hook.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(log.parent, 0o700)
+        except OSError:
+            pass
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(log), os.O_CREAT | os.O_WRONLY | os.O_APPEND | o_nofollow, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as out:
+        child = subprocess.Popen(
+            [sys.executable, "-m", "khipumaq.hook_runner", "pi"],
+            stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT,
+            start_new_session=True, text=True,
+        )
+        child.stdin.write(payload)
+        child.stdin.close()
     return 0
 
 
