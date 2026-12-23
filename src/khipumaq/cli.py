@@ -90,31 +90,23 @@ def _exclusions(exclude_file):
 
 
 def _import_chatgpt(paths, export_id, dry_run, exclude_file=None):
-    from khipumaq.chatgpt_export import LABEL, ingest_chatgpt
+    from khipumaq.chatgpt_export import ingest_chatgpt
     from khipumaq.db import get_database
-    from khipumaq.observability import emit_ingest_event
 
     result = ingest_chatgpt(get_database(), paths, export_id, dry_run=dry_run, exclude=_exclusions(exclude_file))
-    if not dry_run:
-        emit_ingest_event(kind="import-chatgpt", label=LABEL, host=None,
-                          count=result["episodes"]["new"], source_file=paths[0])
     print(json.dumps(result, indent=2))
     return 0
 
 
 def _import_claude_ai(path, dry_run, exclude_file=None):
-    from khipumaq.claude_ai_export import HOST, LABEL, ingest_claude_ai
+    from khipumaq.claude_ai_export import ingest_claude_ai
     from khipumaq.db import get_database
-    from khipumaq.observability import emit_ingest_event
 
     exclude = set()
     if exclude_file is not None:
         lines = (line.split("#")[0].strip() for line in exclude_file.read_text().splitlines())
         exclude = {line for line in lines if line}
     result = ingest_claude_ai(get_database(), path, dry_run=dry_run, exclude=exclude)
-    if not dry_run:
-        emit_ingest_event(kind="import-claude-ai", label=LABEL, host=HOST,
-                          count=result["episodes"]["new"], source_file=path)
     print(json.dumps(result, indent=2))
     return 0
 
@@ -132,7 +124,6 @@ def _sweep(everything):
 
     from khipumaq.db import get_database
     from khipumaq.ingest import read_machine_id, sweep
-    from khipumaq.observability import emit_ingest_event
     from khipumaq.setup import codex_home
 
     started = time.time()
@@ -144,31 +135,26 @@ def _sweep(everything):
                    host=host, machine_id=read_machine_id())
     for kind, root in (("claude", claude_root), ("codex", codex_home() / "sessions")):
         files, count = result[kind]
-        emit_ingest_event(kind=f"sweep-{kind}", label=None, host=host, count=count, source_file=root)
         print(f"sweep: {kind}: {count} episodes from {files} files under {root}")
     from khipumaq.grok import grok_sweep
 
     grok_root = Path.home() / ".grok" / "sessions"
     sessions, count = grok_sweep(get_database(), grok_root, since=since, host=host, machine_id=read_machine_id())
-    emit_ingest_event(kind="sweep-grok", label=None, host=host, count=count, source_file=grok_root)
     print(f"sweep: grok: {count} episodes from {sessions} sessions under {grok_root}")
     from khipumaq.gemini import gemini_sweep
 
     gemini_root = Path.home() / ".gemini" / "tmp"
     files, count = gemini_sweep(get_database(), gemini_root, since=since, host=host, machine_id=read_machine_id())
-    emit_ingest_event(kind="sweep-gemini", label=None, host=host, count=count, source_file=gemini_root)
     print(f"sweep: gemini: {count} episodes from {files} files under {gemini_root}")
     from khipumaq.antigravity import antigravity_sweep
 
     agy_root = Path.home() / ".gemini" / "antigravity-cli"
     conversations, count = antigravity_sweep(get_database(), agy_root, since=since, host=host, machine_id=read_machine_id())
-    emit_ingest_event(kind="sweep-antigravity", label=None, host=host, count=count, source_file=agy_root)
     print(f"sweep: antigravity: {count} episodes from {conversations} conversations under {agy_root}")
     from khipumaq.pi import pi_agent_dir, pi_sweep
 
     pi_root = pi_agent_dir() / "sessions"
     pi_files, pi_count = pi_sweep(get_database(), pi_root, since=since, host=host, machine_id=read_machine_id())
-    emit_ingest_event(kind="sweep-pi", label=None, host=host, count=pi_count, source_file=pi_root)
     print(f"sweep: pi: {pi_count} episodes from {pi_files} files under {pi_root}")
     _sweep_windows(get_database(), since, host)
     SWEEP_STATE.parent.mkdir(parents=True, exist_ok=True)
@@ -181,7 +167,6 @@ def _sweep_windows(db, since, host):
     transcripts: Windows runs no hooks of ours, so this is their only path in."""
     from khipumaq import wsl
     from khipumaq.ingest import sweep
-    from khipumaq.observability import emit_ingest_event
 
     profile = wsl.windows_profile()
     if profile is None:
@@ -196,8 +181,6 @@ def _sweep_windows(db, since, host):
             f0, c0 = totals.get(name, (0, 0))
             totals[name] = (f0 + files, c0 + count)
     for name, (files, count) in totals.items():
-        emit_ingest_event(kind=f"sweep-{name}", label=None, host=host, count=count,
-                          source_file=wsl.windows_path(profile))
         print(f"sweep: {name}: {count} episodes from {files} files under {wsl.windows_path(profile)}")
 
 

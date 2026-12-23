@@ -1,19 +1,11 @@
 """Read-only MCP server over the episodic store.
 
-Two principles, kept from the retired contract layer (spec D2):
-
-1. No write tool. Episodes are written by ingestion of the faithful record —
-   Claude Code transcripts and Codex rollouts — never by the instance
-   reaching for the store, so the record stays an artifact rather than
-   something the instance can edit about itself.
-2. Content-free operational events. `search` and `recall` emit identifiers,
-   digests, and counts only; never query text, snippets, or episode bodies.
+No write tool: episodes are written only by session ingestion, never by the
+instance reaching for the store. Usage telemetry (`events.jsonl` and the
+`queries` collection) is disabled.
 
 The server says one sentence about itself at start (spec D5), rebuilt from
 the store: what it holds, how fresh it is, and when to reach for it.
-
-Each call is also recorded in the store's `queries` collection (A23): how the
-store is used, kept apart from what it holds.
 
 Run for dogfooding:  uv run python -m khipumaq.mcp_server   (stdio transport)
 """
@@ -26,8 +18,7 @@ from khipumaq.describe import SERVER_NAME
 from khipumaq.describe import describe as _describe
 from khipumaq.describe import instructions as _instructions
 from khipumaq.describe import project_label
-from khipumaq.history import QueryHistory, timed
-from khipumaq.observability import emit_recall_event, emit_search_event
+from khipumaq.history import QueryHistory
 from khipumaq.recall import recall as _recall
 from khipumaq.search import search as _search
 
@@ -49,16 +40,6 @@ def _self_description() -> str:
 mcp = FastMCP(SERVER_NAME, instructions=_self_description())
 history = QueryHistory(get_database, project=project_label())
 TOP_LABELS = 30  # describe's default: enough to pick a scope, without the long tail
-
-
-def _client_info(ctx):
-    """The MCP client's name and version from its handshake (Claude Code,
-    Codex and Grok each send their own), or None if it sent none."""
-    try:
-        info = ctx.session.client_params.clientInfo
-        return {"name": info.name, "version": info.version}
-    except Exception:  # noqa: BLE001 — like the history it feeds, this must not fail the tool
-        return None
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
@@ -95,20 +76,16 @@ def search(
     window and labels it could not reach, with `opt_in_matches` counting how
     many episodes in each opt-in archive would have matched, i.e. what a
     fruitless search ruled out and where else to look."""
-    history.client = _client_info(ctx)
-    result, elapsed = timed(_search, get_database(), query, scope=scope, limit=limit, since=since, until=until,
-                            match=match, offset=offset)
-    history.search(query=query, scope=scope, since=since, until=until, limit=limit, result=result, elapsed=elapsed)
-    emit_search_event(
-        query=query,
+    return _search(
+        get_database(),
+        query,
         scope=scope,
+        limit=limit,
         since=since,
         until=until,
-        total=result["total"],
-        returned=len(result["hits"]),
-        keys=[hit["key"] for hit in result["hits"]],
+        match=match,
+        offset=offset,
     )
-    return result
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
@@ -121,11 +98,7 @@ def recall(key: str, context: int = 0, ctx: Context | None = None) -> dict | Non
     minutes later without the earlier turn saying so. `context=N` adds
     `before`: the N exchanges that preceded it in the same session, each with
     its own `key`, often where the user's own words are."""
-    history.client = _client_info(ctx)
-    episode = _recall(get_database(), key, context=context)
-    emit_recall_event(key=key, found=episode is not None)
-    history.recall(key=key, found=episode is not None)
-    return episode
+    return _recall(get_database(), key, context=context)
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
@@ -135,8 +108,6 @@ def describe(all_labels: bool = False, ctx: Context | None = None) -> dict:
     to pick a `scope` for `search` or to check whether ingestion is current.
     Shows the 30 largest labels and declares the rest in `labels_omitted`;
     `all_labels=true` lists every one."""
-    history.client = _client_info(ctx)
-    history.describe()
     stats = _describe(get_database())
     rest = stats["labels"][TOP_LABELS:]
     if all_labels or not rest:

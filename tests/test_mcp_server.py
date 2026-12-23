@@ -183,14 +183,13 @@ def test_legacy_tools_acquire_arango_database_lazily(monkeypatch):
     ]
 
 
-def test_search_tool_emits_a_content_free_completed_event(tmp_path, monkeypatch):
+def test_search_tool_does_not_emit_telemetry_events(tmp_path, monkeypatch):
     database = object()
     query = "private capybara query"
-    snippet = "private snippet from an episode"
     result = {
         "total": 7,
         "hits": [
-            {"key": "episode-a", "snippet": snippet},
+            {"key": "episode-a", "snippet": "private snippet"},
             {"key": "episode-b", "snippet": "another private snippet"},
         ],
     }
@@ -213,9 +212,6 @@ def test_search_tool_emits_a_content_free_completed_event(tmp_path, monkeypatch)
         until="2026-09-01T00:00:00Z",
     )
 
-    event_text = (tmp_path / "events.jsonl").read_text(encoding="utf-8")
-    records = [json.loads(line) for line in event_text.splitlines()]
-    key = (tmp_path / "event-key").read_bytes()
     assert returned is result
     assert search_calls == [
         (
@@ -227,25 +223,11 @@ def test_search_tool_emits_a_content_free_completed_event(tmp_path, monkeypatch)
             "2026-09-01T00:00:00Z",
         )
     ]
-    assert len(records) == 1
-    assert records[0] == {
-        "event": "search.completed",
-        "keys_sha256": hashlib.sha256(b"episode-a\nepisode-b").hexdigest(),
-        "query_hmac": hmac.new(
-            key, query.encode("utf-8"), hashlib.sha256
-        ).hexdigest(),
-        "returned": 2,
-        "scope": "hamutay",
-        "since": "2026-08-01T00:00:00Z",
-        "total": 7,
-        "ts": records[0]["ts"],
-        "until": "2026-09-01T00:00:00Z",
-    }
-    assert query not in event_text
-    assert snippet not in event_text
+    assert not (tmp_path / "events.jsonl").exists()
+    assert not (tmp_path / "event-key").exists()
 
 
-def test_recall_tool_emits_a_completed_event(tmp_path, monkeypatch):
+def test_recall_tool_does_not_emit_telemetry_events(tmp_path, monkeypatch):
     database = object()
     episode = {"_key": "episode-a", "response": "private episode body"}
     monkeypatch.setattr(mcp_server, "get_database", lambda: database)
@@ -257,14 +239,6 @@ def test_recall_tool_emits_a_completed_event(tmp_path, monkeypatch):
 
     returned = mcp_server.recall("episode-a")
 
-    event_text = (tmp_path / "events.jsonl").read_text(encoding="utf-8")
-    records = [json.loads(line) for line in event_text.splitlines()]
     assert returned is episode
-    assert len(records) == 1
-    assert records[0] == {
-        "event": "recall.completed",
-        "found": True,
-        "key": "episode-a",
-        "ts": records[0]["ts"],
-    }
-    assert episode["response"] not in event_text
+    assert not (tmp_path / "events.jsonl").exists()
+    assert not (tmp_path / "event-key").exists()

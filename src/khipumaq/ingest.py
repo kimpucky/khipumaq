@@ -625,8 +625,6 @@ def main(argv=None):
     db = get_database()
     count = ingest_claude_session(db, path, label, dry_run=args.dry_run, host=host, machine_id=machine_id)
     verb = "would ingest" if args.dry_run else "ingested"
-    if not args.dry_run:
-        emit_ingest_event(kind="claude-session", label=label, host=host, count=count, source_file=path)
     print(f"claude-session: {verb} {count} episodes from {path} (label={label}, host={host})")
     return 0
 
@@ -661,8 +659,6 @@ def _main_codex(args):
         count += ingest_codex_rollout(db, file, args.label, dry_run=args.dry_run, host=host, machine_id=machine_id)
     verb = "would ingest" if args.dry_run else "ingested"
     where = f"{len(files)} files under {args.root}" if args.all else files[0]
-    if not args.dry_run:
-        emit_ingest_event(kind="codex", label=args.label, host=host, count=count, source_file=args.root if args.all else files[0])
     print(f"codex: {verb} {count} episodes from {where} (host={host})")
     return 0
 
@@ -717,8 +713,6 @@ def _main_antigravity(args):
         workspace_hint=workspace_hint,
     )
     verb = "would ingest" if args.dry_run else "ingested"
-    if not args.dry_run:
-        emit_ingest_event(kind="antigravity", label=args.label, host=host, count=count, source_file=transcript)
     print(f"antigravity: {verb} {count} episodes from {conversation_dir} (host={host})")
     return 0
 
@@ -788,8 +782,6 @@ def _main_pi(args):
         )
     verb = "would ingest" if args.dry_run else "ingested"
     where = f"{len(files)} files under {root}" if args.all else files[0]
-    if not args.dry_run:
-        emit_ingest_event(kind="pi", label=args.label, host=host, count=count, source_file=root if args.all else files[0])
     print(f"pi: {verb} {count} episodes from {where} (host={host})")
     return 0
 
